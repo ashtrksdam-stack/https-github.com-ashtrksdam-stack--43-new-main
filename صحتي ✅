@@ -1,0 +1,360 @@
+# منصة إجازات مرضية — مشروع كامل (Front + Back)
+
+> هذا المستند يحتوي على: واجهة React (RTL) + Backend Node/Express + إعدادات Docker Compose + مخطط قاعدة بيانات PostgreSQL + أمثلة طلبات curl + ملاحظات أمان ونشر.
+
+---
+
+## 1) ملخص المشروع
+
+الوظائف الأساسية:
+1. رفع إجازة مرضية: رفع ملف (PDF/صورة)، حفظ بيانات المريض (رقم الهوية/الإقامة)، وتخزين سجل الطلب.
+2. استعلام عن حالة الإجازة: بالهوية أو رقم الطلب يعرض حالة الطلب وملف الإجازة (رابط مؤقت).
+3. إدارة الملفات: تخزين محلي أو S3 (اختياري) مع روابط قصيرة الصلاحية.
+4. واجهة بسيطة RTL بالعربية جاهزة للربط مع الخلفية.
+
+---
+
+## 2) بنية المشروع المقترحة
+
+```
+sick-leave-platform/
+├─ backend/
+│  ├─ src/
+│  │  ├─ index.js
+│  │  ├─ routes/leave.js
+│  │  ├─ db.js
+│  │  ├─ uploads/  # (إذا اخترت التخزين المحلي)
+│  ├─ package.json
+│  ├─ Dockerfile
+│  └─ .env.example
+├─ frontend/
+│  ├─ src/App.jsx  (الواجهة التي أنشأناها سابقًا)
+│  └─ package.json
+├─ docker-compose.yml
+└─ README.md
+```
+
+---
+
+## 3) Backend: Node + Express (مخطط كامل)
+
+### ملفات مهمة
+
+**backend/package.json** (مقتطف)
+
+```json
+{
+  "name": "sick-leave-backend",
+  "version": "1.0.0",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "multer": "^1.4.5-lts.1",
+    "pg": "^8.10.0",
+    "knex": "^2.5.1",
+    "uuid": "^9.0.0",
+    "aws-sdk": "^2.1420.0",
+    "dotenv": "^16.0.3",
+    "jsonwebtoken": "^9.0.0",
+    "helmet": "^6.0.0",
+    "express-rate-limit": "^6.7.0"
+  }
+}
+```
+
+**backend/.env.example**
+
+```
+PORT=4000
+DATABASE_URL=postgres://postgres:postgres@db:5432/sick_leave_db
+UPLOADS_DIR=./uploads
+USE_S3=false
+AWS_ACCESS_KEY_ID=
+AWS_SECRET_ACCESS_KEY=
+AWS_REGION=
+S3_BUCKET=
+JWT_SECRET=change-this-secret
+```
+
+**backend/src/db.js** (knex setup)
+
+```js
+const knex = require('knex');
+const knexfile = {
+  client: 'pg',
+  connection: process.env.DATABASE_URL,
+  pool: { min: 0, max: 10 }
+};
+module.exports = knex(knexfile);
+```
+
+**backend/src/index.js**
+
+```js
+require('dotenv').config();
+const express = require('express');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const leaveRoutes = require('./routes/leave');
+const path = require('path');
+
+const app = express();
+app.use(helmet());
+app.use(express.json());
+
+const limiter = rateLimit({ windowMs: 60*1000, max: 60 });
+app.use(limiter);
+
+app.use('/api/leave', leaveRoutes);
+
+// Serve uploaded files if using local storage (protect in production)
+if (process.env.USE_S3 !== 'true') {
+  const uploadsDir = process.env.UPLOADS_DIR || path.join(__dirname, '../uploads');
+  app.use('/uploads', express.static(uploadsDir));
+}
+
+const PORT = process.env.PORT || 4000;
+app.listen(PORT, ()=> console.log('Server listening on', PORT));
+```
+
+**backend/src/routes/leave.js**
+
+```js
+const express = require('express');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+const uuid = require('uuid');
+const db = require('../db');
+const AWS = require('aws-sdk');
+
+const router = express.Router();
+
+// إعدادات multer للتخزين المحلي مؤقتاً
+const uploadsDir = process.env.UPLOADS_DIR || path.join(__dirname, '../../uploads');
+if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+
+const storage = multer.diskStorage({
+  destination: function (req, file, cb) {
+    cb(null, uploadsDir);
+  },
+  filename: function (req, file, cb) {
+    const ext = path.extname(file.originalname);
+    const filename = uuid.v4() + ext;
+    cb(null, filename);
+  }
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  fileFilter: (req, file, cb) => {
+    const allowed = ['application/pdf', 'image/jpeg', 'image/png'];
+    if (allowed.includes(file.mimetype)) cb(null, true);
+    else cb(new Error('نوع الملف غير مدعوم'));
+  }
+});
+
+// Helper: upload to S3 (اختياري)
+async function uploadToS3(localPath, key) {
+  const s3 = new AWS.S3({ region: process.env.AWS_REGION });
+  const fileStream = fs.createReadStream(localPath);
+  const params = { Bucket: process.env.S3_BUCKET, Key: key, Body: fileStream };
+  await s3.upload(params).promise();
+  // يمكنك مكافأة رابط موقع أو توليد رابط مؤقت لاحقاً
+  return `s3://${process.env.S3_BUCKET}/${key}`;
+}
+
+// POST /api/leave/upload
+router.post('/upload', upload.single('file'), async (req, res) => {
+  try {
+    const { identity, serviceCode } = req.body;
+    if (!identity) return res.status(400).json({ error: 'الهوية مطلوبة' });
+    if (!req.file) return res.status(400).json({ error: 'الملف مطلوب' });
+
+    const id = uuid.v4();
+    const filename = req.file.filename;
+    const originalName = req.file.originalname;
+    const localPath = req.file.path;
+    let fileUrl = null;
+
+    if (process.env.USE_S3 === 'true') {
+      // ارفع إلى S3 ثم احذف الملف المحلي
+      const key = `leaves/${filename}`;
+      await uploadToS3(localPath, key);
+      fileUrl = `s3://${process.env.S3_BUCKET}/${key}`;
+      fs.unlinkSync(localPath);
+    } else {
+      // رابط للخادم (انتباه: حماية الوصول في بيئة الإنتاج!)
+      fileUrl = `/uploads/${filename}`;
+    }
+
+    const now = new Date();
+    await db('leaves').insert({
+      id,
+      identity,
+      service_code: serviceCode || null,
+      filename: originalName,
+      stored_filename: filename,
+      file_url: fileUrl,
+      status: 'pending',
+      created_at: now
+    });
+
+    res.json({ requestId: id });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'فشل في رفع الإجازة' });
+  }
+});
+
+// GET /api/leave/query?identity=...&serviceCode=...
+router.get('/query', async (req, res) => {
+  try {
+    const { identity, serviceCode } = req.query;
+    if (!identity && !serviceCode) return res.status(400).json({ error: 'الهوية أو رمز الخدمة مطلوب' });
+
+    let rows;
+    if (serviceCode) {
+      rows = await db('leaves').where('service_code', serviceCode).orderBy('created_at', 'desc');
+    } else {
+      rows = await db('leaves').where('identity', identity).orderBy('created_at', 'desc').limit(10);
+    }
+
+    // إذا كنت تستخدم S3 يمكنك توليد رابط مؤقت هنا
+    res.json(rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'فشل في الاستعلام' });
+  }
+});
+
+module.exports = router;
+```
+
+---
+
+## 4) قاعدة البيانات (Postgres) — مخطط SQL
+
+**schema.sql**
+
+```sql
+CREATE TABLE IF NOT EXISTS leaves (
+  id uuid PRIMARY KEY,
+  identity varchar(50) NOT NULL,
+  service_code varchar(100),
+  filename varchar(255) NOT NULL,
+  stored_filename varchar(255) NOT NULL,
+  file_url text NOT NULL,
+  status varchar(50) NOT NULL DEFAULT 'pending',
+  reviewer_notes text,
+  created_at timestamp with time zone DEFAULT now(),
+  updated_at timestamp with time zone
+);
+
+CREATE INDEX idx_leaves_identity ON leaves(identity);
+CREATE INDEX idx_leaves_service_code ON leaves(service_code);
+```
+
+---
+
+## 5) Docker Compose (لتشغيل محلي سريع)
+
+**docker-compose.yml**
+
+```yaml
+version: '3.8'
+services:
+  db:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: sick_leave_db
+    volumes:
+      - db-data:/var/lib/postgresql/data
+  backend:
+    build: ./backend
+    env_file: ./backend/.env.example
+    ports:
+      - '4000:4000'
+    depends_on:
+      - db
+    volumes:
+      - ./backend/uploads:/app/uploads
+  frontend:
+    build: ./frontend
+    ports:
+      - '3000:3000'
+    depends_on:
+      - backend
+volumes:
+  db-data:
+```
+
+**backend/Dockerfile** (مبسطة)
+
+```dockerfile
+FROM node:18-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install --production
+COPY . ./
+EXPOSE 4000
+CMD ["node", "src/index.js"]
+```
+
+---
+
+## 6) أمثلة طلبات curl (اختبار)
+
+رفع ملف:
+
+```bash
+curl -X POST http://localhost:4000/api/leave/upload \
+  -F "identity=1234567890" \
+  -F "serviceCode=LEAVE-001" \
+  -F "file=@/path/to/your/leave.pdf"
+```
+
+استعلام:
+
+```bash
+curl "http://localhost:4000/api/leave/query?identity=1234567890"
+```
+
+---
+
+## 7) نقاط أمان وخصوصية مهمة
+
+- استخدم HTTPS دائماً في الإنتاج.
+- خزّن الملفات الحساسة في S3 مع مفاتيح وصول محكمة، ويفضل توليد روابط موقّتة (`getSignedUrl`).
+- تشفير البيانات الحساسة في قاعدة البيانات إذا لزم الأمر.
+- تحقق من صلاحيات الوصول: واجهات الإدارة يجب أن تكون محمية بالمصادقة (JWT/OAuth2).
+- سجّل العمليات (audit logs) لأي تنزيل أو عرض لملف إجازة.
+- نفّذ مسحًا للملفات المضرة أو فحصًا للفيروسات أثناء الرفع.
+- حدّد حجم الملف المسموح به ومقبوليات الأنواع.
+- احرص على سياسات احتفاظ بالبيانات (Retention) وحق الحذف.
+
+---
+
+## 8) خطوات لاحقة اختياريّة (أقترحها)
+
+1. إضافة واجهة إدارة للمراجعين (عرض الإجازات، قبول/رفض، كتابة ملاحظات).
+2. تكامل مع نظام الموارد البشرية (HR) أو النظام الوطني إذا توفر API.
+3. إرسال إشعارات (SMS/Email) عند تغيير حالة الطلب.
+4. إضافة اختبار وحدات (unit tests) وCI/CD لنشر آمن.
+
+---
+
+## 9) ماذا أريد منك الآن؟
+
+- هل تريدني أضع الكود كاملاً في المستودع (ملفات Backend كاملة) داخل الـ canvas هنا؟
+- أم تفضل أن أرفع لك أرشيف ZIP للتحميل؟
+- هل تود نشر التطبيق على خادم VPS أو على منصة مثل Render / Heroku / AWS؟
+
+اختر أي خيار وأنا أكمل التنفيذ خطوة-بخطوة.
